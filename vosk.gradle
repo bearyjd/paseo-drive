@@ -1,0 +1,29 @@
+// Keep the model outside git. Only the build machine contacts Alpha Cephei.
+dependencies {
+    implementation 'com.alphacephei:vosk-android:0.3.75@aar'
+    implementation 'net.java.dev.jna:jna:5.18.1@aar'
+}
+def modelAssets = layout.buildDirectory.dir('generated/voskAssets')
+def modelArchive = modelAssets.get().file('vosk-model-small-en-us-0.15.zip').asFile
+def digest = '30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498'
+def prepareSpeech = tasks.register('prepareSpeech') {
+    inputs.property('sha256', digest)
+    outputs.file(modelArchive)
+    doLast {
+        def valid = { File f ->
+            f.isFile() && java.security.MessageDigest.getInstance('SHA-256').digest(f.bytes).encodeHex().toString() == digest
+        }
+        if (!valid(modelArchive)) {
+            modelArchive.parentFile.mkdirs()
+            def tmp = new File(modelArchive.parentFile.parentFile, modelArchive.name + '.part')
+            def url = new URI("https://alphacephei.com/vosk/models/${modelArchive.name}").toURL()
+            url.openConnection().tap { connectTimeout = 30000; readTimeout = 120000 }.inputStream.withCloseable { source ->
+                tmp.withOutputStream { it << source }
+            }
+            if (!valid(tmp)) throw new GradleException("Speech model checksum mismatch")
+            java.nio.file.Files.move(tmp.toPath(), modelArchive.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+}
+android.sourceSets.main.assets.srcDir(modelAssets.get().asFile)
+tasks.named('preBuild').configure { dependsOn(prepareSpeech) }
