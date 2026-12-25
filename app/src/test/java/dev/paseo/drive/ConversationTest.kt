@@ -10,7 +10,7 @@ class ConversationTest {
     private val sent = mutableListOf<Pair<Destination, String>>()
     private val saved = mutableListOf<String>()
     private fun say(text: String, to: Destination? = agent) =
-        conversation.respond(text, to, { dest, body -> sent.add(dest to body) }, saved::add) { "Briefing" }
+        conversation.respond(text, to, { dest, body -> sent.add(dest to body) }, saved::add, { "Briefing" })
 
     @Test fun requiresExactSingleUseConfirmation() {
         assertTrue(say("Tell agent what changed").prompt)
@@ -45,6 +45,16 @@ class ConversationTest {
             assertFalse(say("Tell agent $body").prompt)
             say("confirm send")
         }
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test fun noOverlappingSubmissionWhileAwaitingReceipt() {
+        say("Tell agent first")
+        fun wait(input: String) = conversation.respond(input, agent, { _, _ -> error("duplicate send") },
+            saved::add, { "briefing" }, awaitingReceipt = true)
+        assertFalse(wait("confirm send").prompt)
+        assertFalse(wait("tell agent second").prompt)
+        say("confirm send")
         assertTrue(sent.isEmpty())
     }
 }

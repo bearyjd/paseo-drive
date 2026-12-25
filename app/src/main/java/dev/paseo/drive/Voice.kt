@@ -48,11 +48,27 @@ class Voice(
     private var pending: String? = null
     private var utterance: String? = null
     private var sequence = 0L
-    private var remaining = 0
+    private val session = VoiceSession(android.os.SystemClock::elapsedRealtime)
+    private var queuedAnswer: String? = null
+    private var queuedReceipt: String? = null
+    private var privateOutput = false
+    private var quietAlerts = false
+    private val events = AudioEvents(context, audio, main, attributes) { if (!closed) fail(it) }
+    private val routeCheck = object : Runnable {
+        override fun run() {
+            events.checkRoute()
+            if (focus != null) main.postDelayed(this, 500)
+        }
+    }
+    private val waitTimeout = Runnable {
+        if (utterance == null && pending == null) advance()
+    }
     private var closed = false
     private val deadline = Runnable { fail("Conversation ended.") }
     private val watchdog = Runnable { fail("Voice timed out.") }
-    private val followUp = Runnable { beginListening() }
+    private val followUp = Runnable {
+        if (session.canListen) beginListening() else fail("Conversation ended.")
+    }
 
     private fun takeFocus(): Boolean {
         if (audio.mode != AudioManager.MODE_NORMAL) {
@@ -73,25 +89,30 @@ class Voice(
             return false
         }
         focus = request
+        main.postDelayed(routeCheck, 500)
         return true
     }
 
     private fun releaseFocus() {
         val request = focus ?: return
         focus = null
+        main.removeCallbacks(routeCheck)
         audio.abandonAudioFocusRequest(request)
     }
 
     fun handsFree(enabled: Boolean) {
         silence()
         if (!enabled || closed) return
-        remaining = 5
+        session.start(true)
         main.postDelayed(deadline, 90_000)
         beginListening()
     }
 
     fun listen() {
         silence()
+        if (closed) return
+        session.start(false)
+        main.postDelayed(deadline, 90_000)
         beginListening()
     }
 
@@ -156,7 +177,10 @@ class Voice(
         if (text.isBlank()) return fail("No speech detected.")
         if (text.trimEnd('.', '!').lowercase(Locale.US) in setOf("stop", "cancel", "stop listening"))
             return fail("Stopped.")
-        if (remaining > 0) remaining--
+        events.checkRoute()
+        if (audio.mode != AudioManager.MODE_NORMAL) return fail("Audio is in use.")
+        if (!session.canListen) return fail("Conversation ended.")
+        session.heard()
         recognized(text)
         if (pending == null && utterance == null) silence()
     }
@@ -232,20 +256,53 @@ class Voice(
         }
     }
 
+    fun setPrivacy(privateOutput: Boolean, quietAlerts: Boolean) {
+        val mute = privateOutput && !this.privateOutput
+        this.privateOutput = privateOutput
+        this.quietAlerts = quietAlerts
+        if (mute) {
+            if (focus != null || pending != null) fail("Speech muted.") else silence()
+        }
+    }
+
     fun prompt(text: String) {
-        silence()
-        if (closed || text.isBlank()) return
-        remaining = 1
-        main.postDelayed(deadline, 60_000)
+        session.confirm()
+        if (!session.canListen) return fail("Start listening again to confirm.")
         speak(text)
     }
 
-    fun announce(text: String) {
-        if (focus == null && pending == null && remaining == 0) speak(text)
+    fun awaitAnswer() {
+        if (privateOutput) return
+        session.awaitAnswer()
+        if (session.waiting) main.postDelayed(waitTimeout, 15_000)
+    }
+
+    fun receipt(text: String) {
+        if (closed || privateOutput || text.isBlank()) return
+        events.checkRoute()
+        if (!session.takeReceipt()) return
+        if (utterance != null || pending != null) queuedReceipt = text
+        else if (capture == null && mic == null) speak(text)
+    }
+
+    fun announce(text: String, answer: Boolean = false): Boolean {
+        if (closed || privateOutput || text.isBlank()) return false
+        events.checkRoute()
+        if (!session.canAnnounce) return false
+        if (answer && session.queueAnswer()) {
+            queuedAnswer = text
+            if (pending == null && utterance == null) advance()
+            return true
+        }
+        if (quietAlerts || focus != null || pending != null || session.active) return false
+        speak(text)
+        return true
     }
 
     fun speak(text: String) {
         if (closed || text.isBlank()) return
+        if (privateOutput) return fail("Speech muted.")
+        if (!session.canAnnounce) return
         if (capture != null || mic != null || utterance != null || pending != null) silence()
         main.removeCallbacks(followUp)
         pending = text.take(500)
@@ -285,6 +342,7 @@ class Voice(
     }
 
     private fun play() {
+        events.checkRoute()
         val text = pending ?: return
         if (!takeFocus()) return
         pending = null
@@ -299,20 +357,43 @@ class Voice(
         utterance = null
         main.removeCallbacks(watchdog)
         if (!success) return fail("Speech interrupted.")
-        if (remaining > 0) main.postDelayed(followUp, 450)
-        else {
-            main.removeCallbacks(deadline)
-            releaseFocus()
+        advance()
+    }
+
+    private fun advance() {
+        queuedReceipt?.let {
+            queuedReceipt = null
+            return speak(it)
+        }
+        when (session.next()) {
+            VoiceSession.Next.LISTEN -> main.postDelayed(followUp, 450)
+            VoiceSession.Next.WAIT -> Unit
+            VoiceSession.Next.PLAY_ANSWER -> {
+                main.removeCallbacks(waitTimeout)
+                val answer = queuedAnswer
+                queuedAnswer = null
+                if (answer != null) speak(answer) else silence()
+            }
+            VoiceSession.Next.END -> {
+                session.end(keepReceipt = true)
+                main.removeCallbacks(deadline)
+                main.removeCallbacks(waitTimeout)
+                releaseFocus()
+            }
         }
     }
 
     private fun fail(message: String) {
+        session.interrupt()
         silence()
         feedback(message)
     }
 
     fun silence() {
-        remaining = 0
+        queuedReceipt = null
+        session.end()
+        queuedAnswer = null
+        main.removeCallbacks(waitTimeout)
         main.removeCallbacks(deadline)
         main.removeCallbacks(watchdog)
         main.removeCallbacks(followUp)
@@ -330,6 +411,7 @@ class Voice(
     fun close() {
         if (closed) return
         closed = true
+        events.close()
         worker.execute { model?.close() }
         worker.shutdown()
         silence()

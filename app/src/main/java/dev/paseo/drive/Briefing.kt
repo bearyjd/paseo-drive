@@ -3,7 +3,7 @@ package dev.paseo.drive
 private fun String.spoken(limit: Int = 42): String =
     replace(Regex("https?://\\S+"), "link").replace(Regex("[`*_#\\s]+"), " ").trim().take(limit)
 
-private fun Agent.project() = cwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').spoken()
+private fun Agent.project() = projectName().spoken()
 private fun Agent.name() = title.spoken().ifBlank { project().ifBlank { "Untitled agent" } }
 
 /** Only current snapshots count. An idle agent is not evidence of successful completion. */
