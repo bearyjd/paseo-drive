@@ -77,3 +77,11 @@ A recognition interruption clears the draft. A change of agent identity or conne
 - Device coverage still required before commute use includes real GrapheneOS TTS and recognition, actual call/navigation interruptions, screen-lock behavior, Bluetooth transitions, DHU projection and a parked vehicle. Existing self-hosted endpoints, plugins, restricted live agent dispatch and Tailscale have not been tested. The driving preference is manual. Current builds provide no projected dashboard, wake word or automatic microphone activation.
 
 The [implementation plan](IMPLEMENTATION_PLAN.md) retains later milestones. Agent creation, recurring reports, host audio streaming and cross-host delegation are future work. This build uses direct connections and local speech.
+
+### PR review follow-up
+
+A switch to typing now stops voice capture. Dismissing the dialog without submitting clears any pending confirmation. Matching labels on one host include a distinguishing workspace or ID in the picker and readback. While the previous submission awaits a receipt, Drive holds off on new prompts.
+
+Drive discards stale queue responses and labels counts as snapshots. A missing timeline read expires after 15 seconds so the user can request it again. System alerts now require an explicit daemon notification event. A status transition alone cannot override a delayed notification preference.
+
+Local review checks passed with 27 JVM tests. The separate disposable-daemon test was skipped during this run. CI installs explicit SDK packages and verifies the APK signature before uploading the debug artifact.

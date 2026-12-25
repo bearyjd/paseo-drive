@@ -22,7 +22,7 @@ Local submission means only that the socket accepted the frame. A matching `send
 
 When `agentMessageQueue` is advertised, Drive requests read-only `agent.queue.sync.request` snapshots for up to 20 initially running agents, running transitions and queue admissions. The client retains counts only. Counts may change between snapshots. An unavailable count is unknown. Drive never promotes or withdraws queued items.
 
-`agent_attention_required` supplies finished, permission and error events. Drive honors `shouldNotify` when the event arrives before the 600 ms directory fallback, deduplicating the same reason until a running transition or new reason. A later suppression cannot undo a fallback alert. Updates may originate from other clients and are never proof of completion of a particular prompt.
+`agent_attention_required` supplies finished, permission and error events. Drive requires an explicit `shouldNotify=true` for system alerts and deduplicates the same reason until a running transition or new reason. Hosts without these events still show live status changes, but do not generate inferred system alerts. Updates may originate from other clients and are never proof of completion of a particular prompt.
 
 ## Tests
 

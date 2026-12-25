@@ -56,4 +56,14 @@ class DirectoryTest {
         say("Confirm send")
         assertEquals(listOf("What changed?"), messages)
     }
+
+    @Test fun distinguishTargetsWithSameSpokenName() {
+        val other = atlas.copy(id = "other", workspace = "Bug fixes")
+        val sameHost = mapOf("Tower" to listOf(atlas, other))
+        directory.resolve("Talk to Bug fixes on Tower", sameHost, sameHost.keys, emptyMap(), 100)
+        assertEquals("Atlas, Bug fixes", directory.target!!.destination.title)
+        assertTrue(directory.refresh("Tower", listOf(other)))
+        val colliding = listOf(atlas, other.copy(workspace = atlas.workspace)).targets("Tower")
+        assertNotEquals(colliding.first().destination.title, colliding.last().destination.title)
+    }
 }

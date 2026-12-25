@@ -195,12 +195,13 @@ class MainActivity : Activity() {
                     val agents = Hub.agents[host.name].orEmpty()
                     if (agents.isNotEmpty() && !agents.first().canQueue)
                         addView(label("Monitoring only. This host lacks safe queue support.", 14))
-                    agents.forEach { agent ->
+                    agents.targets(host.name).forEach { choice ->
+                        val agent = choice.agent
                         val project = agent.projectName()
-                        val context = listOf(project, agent.provider, agent.status).filter { it.isNotBlank() }
-                        block(label(agent.title.ifBlank { "Untitled agent" }, 16, white, true))
+                        val context = listOf(project, agent.workspace, agent.provider, agent.status).filter { it.isNotBlank() }
+                        block(label(agent.title.ifBlank { "Untitled agent" } + choice.qualifier, 16, white, true))
                         addView(label(context.joinToString("  ·  "), 14))
-                        if (agent.queued >= 0) addView(label("Queued · ${agent.queued}", 14))
+                        if (agent.queued >= 0) addView(label("Queued at last check · ${agent.queued}", 14))
                         if (Hub.running) {
                             block(button("Select agent") { Hub.select(host.name, agent.id) })
                         }
@@ -283,14 +284,20 @@ class MainActivity : Activity() {
     }
 
     private fun typeRequest() {
+        Hub.beginTyping()
+        var submitted = false
         val text = field("Save an idea to…", "")
         val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Ask, select or send")
             .setView(card().apply { addView(text) })
             .setPositiveButton("Submit") { _, _ ->
-                text.text.toString().trim().takeIf { it.isNotEmpty() }?.let { Hub.query(it) }
+                text.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
+                    submitted = true
+                    Hub.query(it)
+                }
             }
             .setNegativeButton("Cancel", null).create()
+        dialog.setOnDismissListener { if (!submitted) Hub.cancelTyping() }
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.show()
     }

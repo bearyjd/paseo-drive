@@ -1,9 +1,29 @@
 package dev.paseo.drive
 
 // Keep identity separate from speech labels. A reconnect invalidates old targets.
-data class Target(val host: String, val agent: Agent) {
-    val destination get() = Destination(host, agent.id, agent.title.take(50), agent.generation, agent.status == "running")
-    val name get() = "${agent.title.take(50)} on $host"
+fun List<Agent>.targets(host: String): List<Target> {
+    val groups = groupBy { key(it.title.take(50)) }
+    return map { row ->
+        val siblings = groups.getValue(key(row.title.take(50)))
+        val suffix = if (siblings.size == 1) "" else {
+            val workspace = row.workspace.ifBlank { row.projectName() }.take(32)
+            val unique = workspace.isNotBlank() && siblings.count {
+                key(it.workspace.ifBlank { it.projectName() }.take(32)) == key(workspace)
+            } == 1
+            if (unique) ", $workspace" else {
+                val length = (6..row.id.length).firstOrNull { n ->
+                    siblings.none { it.id != row.id && it.id.take(n) == row.id.take(n) }
+                } ?: row.id.length
+                ", ID " + row.id.take(length)
+            }
+        }
+        Target(host, row, suffix)
+    }
+}
+
+data class Target(val host: String, val agent: Agent, val qualifier: String = "") {
+    val destination get() = Destination(host, agent.id, agent.title.take(50) + qualifier, agent.generation, agent.status == "running")
+    val name get() = "${agent.title.take(50)}$qualifier on $host"
     fun stillMatches(row: Agent) = agent.id == row.id && agent.generation == row.generation &&
         agent.title == row.title && agent.cwd == row.cwd && agent.provider == row.provider &&
         agent.workspaceId == row.workspaceId && agent.project == row.project && agent.workspace == row.workspace
@@ -29,9 +49,10 @@ class Directory {
         if (previous.host != host) return false
         val current = rows.singleOrNull(previous::stillMatches)
         if (current == null) { clear(); return true }
-        target = Target(host, current)
+        val refreshed = rows.targets(host).single { it.agent.id == current.id }
+        target = refreshed
         if (current.summary.isNotBlank() && previous.agent.summary != current.summary) update(current.summary)
-        return previous.agent.status != current.status || previous.agent.canQueue != current.canQueue
+        return previous.qualifier != refreshed.qualifier || previous.agent.status != current.status || previous.agent.canQueue != current.canQueue
     }
 
     fun select(choice: Target): String {
@@ -52,7 +73,7 @@ class Directory {
         val text = input.trim().trimEnd('.', '!', '?').lowercase()
         val pending = options
         dismiss()
-        val all = agents.flatMap { (host, rows) -> rows.map { Target(host, it) } }
+        val all = agents.flatMap { (host, rows) -> rows.targets(host) }
         fun exact(a: String, b: String) = key(a).isNotBlank() && key(a) == key(b)
         fun matches(t: Target, s: String) = listOf(t.agent.title, t.agent.projectName(),
             t.agent.workspace, t.agent.provider).any { exact(it, s) }
@@ -102,7 +123,7 @@ class Directory {
             val choice = target ?: return "Choose an agent first."
             val count = choice.agent.queued
             return if (count < 0) "No queue count available for ${choice.name}."
-                else "${choice.name} has $count queued."
+                else "Last check for ${choice.name}. $count queued."
         }
         if (text in listOf("what changed", "what did it accomplish", "repeat that", "repeat",
                 "read the latest update", "tell me more", "what is it doing", "who am i talking to")) {

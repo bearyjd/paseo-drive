@@ -11,13 +11,15 @@ class Conversation(private val now: () -> Long) {
     fun cancel() { draft = null }
 
     fun respond(input: String, selected: Destination?, send: (Destination, String) -> Boolean,
-                save: (String) -> Boolean, ask: (String) -> String): Answer {
+                save: (String) -> Boolean, ask: (String) -> String, awaitingReceipt: Boolean = false): Answer {
         val prior = draft
         cancel()
         val text = input.trim().trimEnd('.', '?', '!')
         val command = text.lowercase()
         return when {
             command == "cancel" -> Answer("Cancelled.")
+            awaitingReceipt && (command == "confirm send" || command.startsWith("tell agent ") ||
+                command.startsWith("queue task ")) -> Answer("Wait for the previous delivery result before sending another message.")
             command == "confirm send" -> when {
                 prior == null || prior.to != selected || now() >= prior.expires ->
                     Answer("No current message. Dictate it again.")

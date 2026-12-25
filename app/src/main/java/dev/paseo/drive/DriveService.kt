@@ -161,10 +161,19 @@ object Hub {
     }
     fun select(host: String, agentId: String) {
         silence()
-        val row = agents[host]?.find { it.id == agentId }
+        val picked = agents[host]?.targets(host)?.singleOrNull { it.agent.id == agentId }
+        val row = picked?.agent
         if (row != null) clients[host]?.requestReport(row)
-        show(if (row == null) "Agent unavailable." else directory.select(Target(host, row)))
+        show(if (picked == null) "Agent unavailable." else directory.select(picked))
     }
+    fun beginTyping() {
+        if (spokenDraft) cancelDraft("Switched to typing.")
+        voicedRequest = null
+        voice?.silence()
+        audioStatus = ""
+        changed?.invoke()
+    }
+    fun cancelTyping() { cancelDraft("Typing cancelled.") }
     fun silence() {
         voicedRequest = null
         conversation.cancel()
@@ -211,7 +220,7 @@ object Hub {
             }
         }, { note ->
             runCatching { Vault(owner).apply { notes = listOf(note) + notes } }.isSuccess
-        }, ::ask)
+        }, ::ask, awaitingReceipt = pending.isNotEmpty())
         spokenDraft = spoken && result.prompt
         val attempt = delivery
         val answer = when {

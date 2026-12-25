@@ -29,7 +29,7 @@ data class Delivery(
 )
 
 /** One instance per host. Callbacks run on the client's worker thread. */
-class PaseoClient(private val listener: Listener, private val receiptTimeoutMs: Long = 15000) : AutoCloseable {
+class PaseoClient(private val listener: Listener, private val receiptTimeoutMs: Long = 15000, private val reportTimeoutMs: Long = 15000) : AutoCloseable {
     interface Listener {
         fun onStatus(message: String, connected: Boolean)
         fun onAgents(agents: List<Agent>)
@@ -309,7 +309,7 @@ class PaseoClient(private val listener: Listener, private val receiptTimeoutMs: 
             "agent_update" -> {
                 val agentId = when (payload.optString("kind")) {
                     "upsert" -> update(payload.getJSONObject("agent"))
-                    "remove" -> payload.getString("agentId").also { agents.remove(it) }
+                    "remove" -> payload.getString("agentId").also { forget(it) }
                     else -> return
                 }
                 if (directoryRequest.isNotEmpty()) liveChanges.add(agentId) else publish()
@@ -365,10 +365,19 @@ class PaseoClient(private val listener: Listener, private val receiptTimeoutMs: 
         }
     }
 
+    private fun forget(key: String) {
+        agents.remove(key)
+        queueRequests.entries.removeAll { it.value == key }
+        alerts.remove(key)
+        val obsolete = pending.filterValues { it.id == key }.keys
+        replies.removeAll(obsolete)
+        pending.keys.removeAll(obsolete)
+    }
+
     private fun update(row: JSONObject): String {
         val key = row.getString("id")
         if (!row.isNull("archivedAt") || row.optBoolean("internal") || row.optBoolean("background")) {
-            agents.remove(key)
+            forget(key)
             return key
         }
         val previous = agents[key]
@@ -387,25 +396,12 @@ class PaseoClient(private val listener: Listener, private val receiptTimeoutMs: 
             queued = if (previous?.status == state) previous.queued else -1)
         agents[key] = if (previous?.copy(summary = "") == agent) previous else agent
         if (directoryRequest.isEmpty() && previous != null && state != previous.status) {
+            queueRequests.entries.removeAll { it.value == key }
             if (state == "running") {
                 alerts.remove(key)
                 inspect(key)
-            } else {
-                val reason = when (state) {
-                    "idle" -> if (previous.status == "running") "finished" else null
-                    "error", "permission" -> state
-                    else -> null
-                }
-                if (reason != null) {
-                    val currentGeneration = generation
-                    worker.schedule({
-                        synchronized(this) {
-                            if (online && generation == currentGeneration && agents[key]?.status == state)
-                                attention(key, reason, true)
-                        }
-                    }, 600, java.util.concurrent.TimeUnit.MILLISECONDS)
-                }
             }
+            // Only explicit attention events carry the daemon's notification policy.
         }
         if (directoryRequest.isEmpty() && state == "idle" && previous?.copy(summary = "") != agent) {
             timeline(agent, previous != null && previous.status != "idle")
@@ -433,6 +429,12 @@ class PaseoClient(private val listener: Listener, private val receiptTimeoutMs: 
             .put("agentId", agent.id).put("direction", "tail").put("projection", "projected").put("limit", 12))
         pending[requestId] = agent
         if (needsReply) replies.add(requestId)
+        worker.schedule({
+            synchronized(this) {
+                pending.remove(requestId)
+                replies.remove(requestId)
+            }
+        }, reportTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
     private fun attention(key: String, reason: String, notify: Boolean) {
