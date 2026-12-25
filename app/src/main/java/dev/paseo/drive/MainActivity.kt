@@ -16,6 +16,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -31,6 +32,7 @@ class MainActivity : Activity() {
     private val white = Color.rgb(239, 250, 247)
     private lateinit var hosts: LinearLayout
     private lateinit var notes: LinearLayout
+    private lateinit var receipt: TextView
     private lateinit var response: TextView
     private lateinit var audioStatus: TextView
     private lateinit var target: TextView
@@ -54,9 +56,11 @@ class MainActivity : Activity() {
             })
             addView(label("Set up while parked. Keep your phone out of reach on the road.", 14))
             block(card().apply {
-                addView(label("YOUR BRIEFING", 12, mint, true))
+                addView(label("CONVERSATION", 12, mint, true))
                 response = label("", 20, white)
                 addView(response)
+                receipt = label("", 14, mint)
+                addView(receipt)
                 audioStatus = label("", 14, mint)
                 addView(audioStatus)
                 session = button("", true) {
@@ -89,6 +93,27 @@ class MainActivity : Activity() {
             }, 24)
             hosts = column()
             addView(hosts)
+            block(label("Speech settings", 22, white, true), 24)
+            block(card().apply {
+                addView(label("Choose before departure. Driving mode uses phone audio alongside Android Auto.", 14))
+                for ((key, title) in listOf("drive" to "Driving · short answers and grouped alerts",
+                    "quiet" to "Quiet alerts · skip spoken notifications",
+                    "mute" to "Screen only · mute all speech")) {
+                    addView(CheckBox(this@MainActivity).apply {
+                        text = title
+                        setTextColor(white)
+                        textSize = 15f
+                        minHeight = dp(48)
+                        isChecked = Hub.preferences(context).getBoolean(key, false)
+                        setOnCheckedChangeListener { _, enabled ->
+                            Hub.silence()
+                            Hub.preferences(context).edit().putBoolean(key, enabled).apply()
+                            Hub.configure(context)
+                        }
+                    })
+                }
+                addView(label("Say “read alerts” for saved notices. Use only restricted agents. Anyone nearby can confirm.", 14))
+            })
             block(label("Review later", 22, white, true), 24)
             addView(label("Saved on this phone. Reminders stay here without an alarm.", 14))
             notes = column()
@@ -139,10 +164,12 @@ class MainActivity : Activity() {
         status.text = if (Hub.running) "●  ACTIVE" else "○  IDLE"
         audioStatus.text = Hub.audioStatus
         audioStatus.visibility = if (Hub.audioStatus.isBlank()) View.GONE else View.VISIBLE
+        receipt.text = Hub.deliveryStatus
+        receipt.visibility = if (Hub.deliveryStatus.isBlank()) View.GONE else View.VISIBLE
         response.text = Hub.response.ifBlank {
             if (Hub.running) "Try “Which agents have finished?”" else "Start a session to check on your agents or save an idea."
         }
-        target.text = if (Hub.target.isBlank()) "While parked, choose a restricted idle agent below for messages."
+        target.text = if (Hub.target.isBlank()) "Say “Talk to Atlas on Alto” or “List projects”."
             else "To ${Hub.target} · Say “Tell agent …”, then “confirm send” or “cancel”."
         session.text = if (Hub.running) "Stop session" else "Start session"
         actions.visibility = if (Hub.running) View.VISIBLE else View.GONE
@@ -163,14 +190,19 @@ class MainActivity : Activity() {
                         if (!Hub.running) addView(button("Edit") { edit(host) })
                     })
                     addView(label(Hub.states[host.name].takeIf { Hub.running } ?: host.url, 14, mint))
+                    val projects = Hub.projects[host.name].orEmpty()
+                    if (projects.isNotEmpty()) addView(label("Projects · " + projects.joinToString(", "), 14))
                     val agents = Hub.agents[host.name].orEmpty()
+                    if (agents.isNotEmpty() && !agents.first().canQueue)
+                        addView(label("Monitoring only. This host lacks safe queue support.", 14))
                     agents.forEach { agent ->
-                        val project = agent.cwd.trimEnd('/').substringAfterLast('/')
+                        val project = agent.projectName()
                         val context = listOf(project, agent.provider, agent.status).filter { it.isNotBlank() }
                         block(label(agent.title.ifBlank { "Untitled agent" }, 16, white, true))
                         addView(label(context.joinToString("  ·  "), 14))
-                        if (Hub.running && agent.status == "idle") {
-                            block(button("Select for messages") { Hub.select(host.name, agent.id) })
+                        if (agent.queued >= 0) addView(label("Queued · ${agent.queued}", 14))
+                        if (Hub.running) {
+                            block(button("Select agent") { Hub.select(host.name, agent.id) })
                         }
                     }
                 })
@@ -253,7 +285,7 @@ class MainActivity : Activity() {
     private fun typeRequest() {
         val text = field("Save an idea to…", "")
         val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Ask or save an idea")
+            .setTitle("Ask, select or send")
             .setView(card().apply { addView(text) })
             .setPositiveButton("Submit") { _, _ ->
                 text.text.toString().trim().takeIf { it.isNotEmpty() }?.let { Hub.query(it) }

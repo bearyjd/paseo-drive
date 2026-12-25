@@ -16,19 +16,32 @@ import java.util.concurrent.TimeUnit.SECONDS
 
 data class Agent(
     val id: String, val title: String, val status: String, val cwd: String,
-    val provider: String = "", val summary: String = "", val updatedAt: Long = 0
+    val provider: String = "", val summary: String = "", val updatedAt: Long = 0,
+    val generation: Long = 0, val canQueue: Boolean = false, val project: String = "",
+    val workspace: String = "", val queued: Int = -1, val workspaceId: String = ""
+)
+
+enum class DeliveryState { SUBMITTED, ACCEPTED, QUEUED, REJECTED, UNKNOWN, OFFLINE, UNSUPPORTED, STALE, BUSY }
+
+data class Delivery(
+    val generation: Long, val agentId: String, val requestId: String, val messageId: String,
+    val state: DeliveryState
 )
 
 /** One instance per host. Callbacks run on the client's worker thread. */
-class PaseoClient(private val listener: Listener) : AutoCloseable {
+class PaseoClient(private val listener: Listener, private val receiptTimeoutMs: Long = 15000) : AutoCloseable {
     interface Listener {
         fun onStatus(message: String, connected: Boolean)
         fun onAgents(agents: List<Agent>)
         fun onError(message: String)
+        fun onDelivery(delivery: Delivery) {}
+        fun onAttention(agentId: String, kind: String) {}
+        fun onProjects(projects: List<String>) {}
         fun onReply(agentId: String, text: String) {}
     }
 
     companion object {
+        private val generations = java.util.concurrent.atomic.AtomicLong()
         private val http = OkHttpClient.Builder().pingInterval(25, SECONDS)
             .followRedirects(false).followSslRedirects(false).build()
         private val worker = Executors.newSingleThreadScheduledExecutor { task ->
@@ -53,23 +66,63 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
         private fun id() = UUID.randomUUID().toString()
     }
 
-    private data class Destination(val socket: WebSocket, val ids: Set<String>)
-    @Volatile private var destination: Destination? = null
-    private val sends = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var lifecycle = 0L
+    private var generation = 0L
+    private var canQueue = false
+    private var inspectQueue = false
+    private var online = false
+    private var workspaceRequest = ""
+    private val workspaces = mutableMapOf<String, Pair<String, String>>()
+    private val projects = mutableSetOf<String>()
+    private val queueRequests = mutableMapOf<String, String>()
+    private val sends = mutableMapOf<String, Delivery>()
     private val replies = mutableSetOf<String>()
+    private val alerts = mutableMapOf<String, String>()
 
-    /** True means enqueued on this live socket. Never replay prompts on reconnect. */
-    fun send(agentId: String, text: String): Boolean {
-        val target = destination ?: return false
-        if (agentId !in target.ids || text.isBlank()) return false
+    // Check the same snapshot the caller confirmed, under the socket callback lock.
+    @Synchronized fun send(agent: Agent, text: String, allowBusy: Boolean = false): Delivery {
         val requestId = id()
+        val messageId = id()
+        fun result(state: DeliveryState) = Delivery(generation, agent.id, requestId, messageId, state)
+        val ws = socket ?: return result(DeliveryState.OFFLINE)
+        if (!online) return result(DeliveryState.OFFLINE)
+        if (!canQueue) return result(DeliveryState.UNSUPPORTED)
+        val current = agents[agent.id] ?: return result(DeliveryState.STALE)
+        if (current.status != "idle" && !(allowBusy && current.status == "running"))
+            return result(DeliveryState.BUSY)
+        if (text.isBlank() || current.copy(summary = "", queued = -1) != agent.copy(summary = "", queued = -1))
+            return result(DeliveryState.STALE)
         val message = JSONObject().put("type", "send_agent_message_request")
-            .put("agentId", agentId).put("text", text).put("requestId", requestId)
-            .put("messageId", id()).put("activeTurnBehavior", "queue")
-        sends.add(requestId)
-        val sent = target.socket.send(JSONObject().put("type", "session").put("message", message).toString())
-        if (!sent) sends.remove(requestId)
-        return sent
+            .put("agentId", agent.id).put("text", text).put("requestId", requestId)
+            .put("messageId", messageId).put("activeTurnBehavior", "queue")
+        if (!ws.send(JSONObject().put("type", "session").put("message", message).toString()))
+            return result(DeliveryState.OFFLINE)
+        val submitted = result(DeliveryState.SUBMITTED)
+        sends[requestId] = submitted
+        worker.schedule({
+            synchronized(this) { settle(requestId, DeliveryState.UNKNOWN) }
+        }, receiptTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        return submitted
+    }
+
+    private fun settle(requestId: String, state: DeliveryState) {
+        val record = sends.remove(requestId) ?: return
+        listener.onDelivery(record.copy(state = state))
+    }
+
+    private fun receipt(requestId: String, payload: JSONObject) {
+        val record = sends[requestId] ?: return
+        if (payload.opt("agentId") != record.agentId ||
+            (payload.has("messageId") && payload.opt("messageId") != record.messageId)) return
+        val state = when {
+            payload.opt("accepted") == false -> DeliveryState.REJECTED
+            payload.opt("accepted") != true || !payload.isNull("error") -> return
+            payload.opt("deliveryStatus") == "queued" -> DeliveryState.QUEUED
+            payload.has("deliveryStatus") -> return
+            else -> DeliveryState.ACCEPTED
+        }
+        settle(requestId, state)
+        if (state == DeliveryState.QUEUED) inspect(record.agentId)
     }
 
     private val clientId = id()
@@ -83,24 +136,40 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
     private var directoryRequest = ""
     private val liveChanges = mutableSetOf<String>()
 
-    fun connect(url: String, password: String = "") {
-        destination = null
+    // Revoke callbacks synchronously, before the worker can drain an older socket.
+    @Synchronized fun connect(url: String, password: String = "") {
+        online = false
+        val epoch = ++lifecycle
         worker.execute {
-            reset()
-            delay = 1
-            val endpoint = normalizeUrl(url)
-            if (endpoint == null) {
-                listener.onStatus("Invalid server address", false)
-                listener.onError("Use a secure wss:// server address")
-            } else open(endpoint, password)
+            synchronized(this) {
+                if (epoch != lifecycle) return@synchronized
+                reset()
+                delay = 1
+                val endpoint = normalizeUrl(url)
+                if (endpoint == null) {
+                    listener.onStatus("Invalid server address", false)
+                    listener.onError("Use a secure wss:// server address")
+                } else open(endpoint, password)
+            }
         }
     }
 
-    override fun close() { destination = null; worker.execute { reset() } }
+    @Synchronized override fun close() {
+        online = false
+        val epoch = ++lifecycle
+        worker.execute { synchronized(this) { if (epoch == lifecycle) reset() } }
+    }
 
     private fun reset() {
-        destination = null
-        sends.clear()
+        online = false
+        sends.keys.toList().forEach { settle(it, DeliveryState.UNKNOWN) }
+        alerts.clear()
+        queueRequests.clear()
+        workspaces.clear()
+        projects.clear()
+        workspaceRequest = ""
+        canQueue = false
+        inspectQueue = false
         replies.clear()
         retry?.cancel(false)
         timeout?.cancel(false)
@@ -113,10 +182,16 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
     }
 
     private fun open(url: String, password: String) {
+        val epoch = lifecycle
+        generation = generations.incrementAndGet()
         listener.onStatus("Connecting", false)
         val events = object : WebSocketListener() {
             private fun current(ws: WebSocket, block: () -> Unit) {
-                worker.execute { if (ws === socket) block() }
+                worker.execute {
+                    synchronized(this@PaseoClient) {
+                        if (epoch == lifecycle && ws === socket) block()
+                    }
+                }
             }
 
             override fun onOpen(webSocket: WebSocket, response: Response) = current(webSocket) {
@@ -153,12 +228,14 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
             fun reconnect() {
                 reset()
                 listener.onStatus("Retrying in ${delay}s", false)
-                retry = worker.schedule({ open(url, password) }, delay, SECONDS)
+                retry = worker.schedule({
+                    synchronized(this@PaseoClient) { if (epoch == lifecycle) open(url, password) }
+                }, delay, SECONDS)
                 delay = (delay * 2).coerceAtMost(60)
             }
         }
         socket = http.newWebSocket(Request.Builder().url(url).build(), events)
-        timeout = worker.schedule({ events.reconnect() }, 30, SECONDS)
+        timeout = worker.schedule({ synchronized(this) { if (epoch == lifecycle) events.reconnect() } }, 30, SECONDS)
     }
 
     private fun stop(reason: String) {
@@ -194,7 +271,11 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
         if (!ready) {
             if (type == "status" && payload.optString("status") == "server_info") {
                 ready = true
+                val features = payload.optJSONObject("features")
+                canQueue = features?.opt("nonAgentMessageQueue") == true
+                inspectQueue = features?.opt("agentMessageQueue") == true
                 directory()
+                if (canQueue || features?.opt("stableProjectIdentity") == true) workspacePage()
             }
             return
         }
@@ -217,7 +298,9 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
                 liveChanges.clear()
                 timeout?.cancel(false)
                 delay = 1
+                online = true
                 publish()
+                agents.values.filter { it.status == "running" }.take(20).forEach { inspect(it.id) }
                 listener.onStatus("Connected", true)
                 agents.values.sortedByDescending { it.updatedAt }
                     .filter { it.provider.equals("codex", true) && it.status == "idle" }
@@ -231,14 +314,28 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
                 }
                 if (directoryRequest.isNotEmpty()) liveChanges.add(agentId) else publish()
             }
-            "send_agent_message_response" -> {
-                if (sends.remove(requestId) && !payload.optBoolean("accepted"))
-                    listener.onError("Paseo declined the message")
+            "send_agent_message_response" -> receipt(requestId, payload)
+            "fetch_workspaces_response" -> if (workspaceRequest.isNotEmpty() && requestId == workspaceRequest)
+                workspaceResult(payload)
+            "agent.queue.sync.response" -> {
+                val key = queueRequests.remove(requestId) ?: return
+                val agent = agents[key] ?: return
+                val count = payload.optJSONObject("snapshot")?.optJSONArray("items")?.length() ?: return
+                agents[key] = agent.copy(queued = count)
+                publish()
+            }
+            "agent_attention_required" -> {
+                val key = payload.optString("agentId")
+                val reason = payload.optString("reason")
+                if (key in agents && reason in listOf("finished", "permission", "error"))
+                    attention(key, reason, payload.opt("shouldNotify") == true)
             }
             "fetch_agent_timeline_response" -> {
                 val live = replies.remove(requestId)
                 val agent = pending.remove(requestId) ?: return
-                if (agent.id != payload.optString("agentId") || agents[agent.id] != agent) return
+                val current = agents[agent.id] ?: return
+                if (agent.id != payload.optString("agentId") || current.status != "idle" ||
+                    current.updatedAt != agent.updatedAt) return
                 val entries = payload.optJSONArray("entries") ?: return
                 for (i in entries.length() - 1 downTo 0) {
                     val item = entries.getJSONObject(i).getJSONObject("item")
@@ -247,7 +344,7 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
                         "assistant_message" -> {
                             val text = item.optString("text").trim()
                             if (text.isEmpty()) continue
-                            agents[agent.id] = agent.copy(summary = text.take(1200))
+                            agents[agent.id] = current.copy(summary = text.take(1200))
                             publish()
                             if (live) listener.onReply(agent.id, text.take(1200))
                             break
@@ -257,9 +354,11 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
             }
             "rpc_error" -> if (requestId == directoryRequest && requestId.isNotEmpty()) {
                 stop("Cannot read agent directory")
-            } else if (sends.remove(requestId)) {
-                listener.onError("Cannot send message to Paseo")
+            } else if (requestId in sends) {
+                if (!payload.has("requestType") || payload.opt("requestType") == "send_agent_message_request")
+                    settle(requestId, DeliveryState.REJECTED)
             } else {
+                queueRequests.remove(requestId)
                 replies.remove(requestId)
                 pending.remove(requestId)
             }
@@ -279,13 +378,50 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
             row.optBoolean("nextTurnPending") -> "running"
             else -> row.getString("status")
         }
+        val workspaceId = row.opt("workspaceId") as? String ?: ""
+        val names = workspaces[workspaceId]
         val agent = Agent(key, (row.opt("title") as? String)?.takeIf { it.isNotBlank() } ?: key.take(8),
-            state, row.optString("cwd"), row.optString("provider"), updatedAt = updated)
+            state, row.optString("cwd"), row.optString("provider"), updatedAt = updated,
+            generation = generation, canQueue = canQueue, workspaceId = workspaceId,
+            workspace = names?.second.orEmpty(), project = names?.first.orEmpty(),
+            queued = if (previous?.status == state) previous.queued else -1)
         agents[key] = if (previous?.copy(summary = "") == agent) previous else agent
+        if (directoryRequest.isEmpty() && previous != null && state != previous.status) {
+            if (state == "running") {
+                alerts.remove(key)
+                inspect(key)
+            } else {
+                val reason = when (state) {
+                    "idle" -> if (previous.status == "running") "finished" else null
+                    "error", "permission" -> state
+                    else -> null
+                }
+                if (reason != null) {
+                    val currentGeneration = generation
+                    worker.schedule({
+                        synchronized(this) {
+                            if (online && generation == currentGeneration && agents[key]?.status == state)
+                                attention(key, reason, true)
+                        }
+                    }, 600, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+            }
+        }
         if (directoryRequest.isEmpty() && state == "idle" && previous?.copy(summary = "") != agent) {
             timeline(agent, previous != null && previous.status != "idle")
         }
         return key
+    }
+
+    fun requestReport(selected: Agent) {
+        worker.execute {
+            synchronized(this) {
+                val current = agents[selected.id] ?: return@synchronized
+                if (online && generation == selected.generation && current.summary.isBlank() &&
+                    current.status == "idle" && pending.values.none { it.id == current.id })
+                    timeline(current)
+            }
+        }
     }
 
     private fun timeline(agent: Agent, live: Boolean = false) {
@@ -299,8 +435,52 @@ class PaseoClient(private val listener: Listener) : AutoCloseable {
         if (needsReply) replies.add(requestId)
     }
 
+    private fun attention(key: String, reason: String, notify: Boolean) {
+        if (alerts.put(key, reason) != reason && notify) listener.onAttention(key, reason)
+    }
+
+    private fun inspect(key: String) {
+        if (!inspectQueue || key !in agents) return
+        queueRequests.entries.removeAll { it.value == key }
+        val requestId = request(JSONObject().put("type", "agent.queue.sync.request")
+            .put("args", JSONObject().put("agentId", key)))
+        queueRequests[requestId] = key
+    }
+
+    private fun workspacePage(cursor: String? = null) {
+        workspaceRequest = request(JSONObject().put("type", "fetch_workspaces_request")
+            .put("page", JSONObject().put("limit", 200).put("cursor", cursor)))
+    }
+
+    private fun workspaceResult(payload: JSONObject) {
+        val entries = payload.optJSONArray("entries") ?: return
+        for (i in 0 until entries.length()) {
+            val row = entries.getJSONObject(i)
+            val project = row.opt("projectDisplayName") as? String ?: ""
+            if (project.isNotBlank()) projects.add(project)
+            workspaces[row.getString("id")] = project to row.optString("name")
+        }
+        val empty = payload.optJSONArray("emptyProjects")
+        if (empty != null) for (i in 0 until empty.length()) {
+            val name = empty.getJSONObject(i).optString("projectDisplayName")
+            if (name.isNotBlank()) projects.add(name)
+        }
+        val page = payload.optJSONObject("pageInfo")
+        val cursor = page?.opt("nextCursor") as? String
+        if (page?.optBoolean("hasMore") == true && !cursor.isNullOrBlank()) {
+            workspacePage(cursor)
+            return
+        }
+        workspaceRequest = ""
+        listener.onProjects(projects.sorted())
+        agents.entries.forEach { entry ->
+            val names = workspaces[entry.value.workspaceId] ?: return@forEach
+            entry.setValue(entry.value.copy(project = names.first, workspace = names.second))
+        }
+        if (online) publish()
+    }
+
     private fun publish() {
-        destination = socket?.let { Destination(it, agents.filterValues { row -> row.status == "idle" }.keys.toSet()) }
         listener.onAgents(agents.values.sortedByDescending { it.updatedAt })
     }
 }

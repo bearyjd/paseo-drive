@@ -32,12 +32,27 @@ Gradle fetches dependencies and a checksum-verified US English Vosk model on the
 
 ## Talk to an agent
 
-Choose **Select for messages** on an idle agent while parked. Choose **Listen** for one request or **Conversation** for up to five turns or 90 seconds. Say “Tell agent what changed in Atlas.” Check the spoken recipient and text. Say **confirm send** within 60 seconds or **cancel**. The confirmation ends the exchange. When the agent returns to idle, Drive tries to read its latest reply if audio is free. You can also type requests and confirmations while parked.
+Before departure, choose **Listen** for one request or **Conversation** for up to five turns or 90 seconds. You can also type requests and confirmations while parked.
+
+1. Say “Talk to NetLens on Tower” or choose **Select agent**. If several agents match, give the host, provider or exact title. If that still leaves multiple candidates, choose from the phone while parked.
+2. Ask “What changed?” for the last available report. “Repeat that” repeats the selected agent's latest update. These queries use session data and do not send a prompt.
+3. Say “Tell agent investigate battery usage.” For a running agent, use “Queue task investigate battery usage.” Check the recipient and message. Say **confirm send** within 60 seconds or **cancel**. Use the same input method for drafting and confirming.
+4. Wait for **Accepted by the host** or **Queued by the host**. Submission alone does not confirm delivery. If delivery is unknown, check Paseo before repeating. A subsequent agent update can come from another client.
+
+Drive requires the daemon to advertise `nonAgentMessageQueue` for sending. Older hosts can still provide monitoring. Confirmation uses one turn in Conversation. When turns remain, Drive waits up to 15 seconds for a selected agent update before ending the exchange. Start a fresh session interaction to ask for an update later.
+
+### Speech settings
+
+Select **Driving** while parked for short replies and grouped alerts. Use “Read alerts” to hear them. **Quiet alerts** suppresses unsolicited speech. **Screen only** mutes speech and prevents voice confirmation without an audible readback. A detected route change or audio interruption cancels an unconfirmed draft. A fresh listening action is required to resume. The driving preference is manual. It does not detect the car or start the microphone automatically.
 
 **Use a restricted agent.** A confirmed prompt goes to the actual agent with its existing tools and permissions. Drive filters common commands and never grants permissions. Natural language filters cannot enforce a sandbox. Enforce restrictions on the daemon and agent. Never use unattended privileged agents. Anyone nearby can speak a confirmation. Leave reviews, approvals, commands, deployments and destructive changes for the regular Paseo client when parked. Check Paseo after uncertain delivery before repeating a message.
 
 | Try saying | What happens |
 | --- | --- |
+| List hosts | Names saved hosts and flags offline ones |
+| List projects on Tower | Lists known projects including those without visible agents where supported |
+| Talk to Atlas on Alto | Selects an exact host and agent match |
+| Queue status | Reads the latest available count for the selected agent |
 | Give me my morning project briefing | Counts current active, idle and attention states |
 | What is happening on Alto | Filters by host |
 | Which agents have finished | Lists idle and closed agents, without assuming success |
@@ -52,4 +67,4 @@ There is no telemetry or intermediary service. The phone stores host records and
 
 With Node.js 22 or newer, run `npm ci --ignore-scripts --prefix mock` and `node mock/daemon.cjs`. Forward the emulator port using `adb -e reverse tcp:17867 tcp:17867`. Add `ws://127.0.0.1:17867/ws` as Alto. The mock accepts an optional MOCK_PASSWORD environment variable. Select Atlas, send a test message, background the app and check the completion notification. Restart the mock to test reconnect. Additional instances accept a port argument.
 
-[Architecture and compatibility](DEVELOPMENT.md) · [Protocol](PROTOCOL.md) · [Voice and car limitations](VOICE.md) · [Contributor instructions](AGENTS.md)
+[Implementation plan](IMPLEMENTATION_PLAN.md) · [Architecture and compatibility](DEVELOPMENT.md) · [Protocol](PROTOCOL.md) · [Voice and car limitations](VOICE.md) · [Contributor instructions](AGENTS.md)
