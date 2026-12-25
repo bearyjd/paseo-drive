@@ -45,3 +45,19 @@ Tested profile creation, session start, agent discovery, typed message readback 
 1. Run the [parked checklist](VOICE.md) with restricted agents, valid TLS, call interruptions, vehicle audio and GrapheneOS permission changes. Validate the direct protocol against current releases before relying on it.
 2. Add an upstream schema compatibility job, server-enforced constrained conversations, explicit acknowledgement tracking, relay pairing and workspace enumeration independent of agents.
 3. Improve dialogue resumption, selectable speech locales, accessible controls and notification privacy preferences. Recheck car categories before any projection work.
+
+## Design decision · One voice interface for two contexts
+
+The agreed direction is one conversation engine for standalone phone use and use alongside Android Auto. The current APK provides a phone session with bounded listening and manual agent selection. Vehicle transitions and the features below are planned. No projected car interface is assumed.
+
+- **Standalone.** Let the user select a host, project and agent by voice, ask follow-up questions, dictate tasks and hear replies through the phone or headset. Resolve ambiguous names before changing targets.
+- **In the car.** Keep replies short, defer detailed reviews and batch low-priority alerts. Offer an opt-in commute briefing when Android permits it. Keep manual parked setup available. Audio routing, microphone access and connection detection need device testing.
+- **Changing contexts.** Retain the conversation and selected host and agent within a live session where possible. Stop listening on audio interruption. Invalidate pending confirmations on route changes, disconnects or target changes. Require a fresh readback before sending. Never replay a prompt after reconnect.
+
+### Upstream review and implementation order
+
+Reviewed [Paseo 5d3909a](https://github.com/getpaseo/paseo/tree/5d3909a5b4f1fa45b10e9c94601bcbe737910567). Live interoperability remains unverified.
+
+1. **Make delivery explicit.** Check each host's [nonAgentMessageQueue capability](https://github.com/getpaseo/paseo/blob/5d3909a5b4f1fa45b10e9c94601bcbe737910567/packages/client/src/daemon-client-core.ts#L5382-L5395) before requesting queue behavior. Drive currently sends that option unconditionally. Do not silently fall back to interrupting a running turn. Track [daemon receipts](https://github.com/getpaseo/paseo/blob/5d3909a5b4f1fa45b10e9c94601bcbe737910567/packages/protocol/src/messages.ts#L6473-L6491) separately from local submission and completion.
+2. **Add conversational targeting and speech options.** Preserve local recognition for offline capture. Offer [host dictation](https://github.com/getpaseo/paseo/blob/5d3909a5b4f1fa45b10e9c94601bcbe737910567/packages/client/src/daemon-client-core.ts#L5790-L5895) with explicit opt-in before transmitting audio. Native voice mode [forwards spoken input directly](https://github.com/getpaseo/paseo/blob/5d3909a5b4f1fa45b10e9c94601bcbe737910567/packages/server/src/server/session.ts#L1821-L1830). Use dictation followed by local confirmation for delegated work.
+3. **Improve briefings.** Query [projects and workspaces](https://github.com/getpaseo/paseo/blob/5d3909a5b4f1fa45b10e9c94601bcbe737910567/packages/client/src/index.ts#L1068-L1085) and consume [attention events](https://github.com/getpaseo/paseo/blob/5d3909a5b4f1fa45b10e9c94601bcbe737910567/packages/protocol/src/messages.ts#L6319-L6340). Respect notification preferences and deduplicate alerts. Evaluate scheduled reports and [connected hosts](https://github.com/getpaseo/paseo/blob/5d3909a5b4f1fa45b10e9c94601bcbe737910567/docs/connected-hosts.md) after validating direct connections.
